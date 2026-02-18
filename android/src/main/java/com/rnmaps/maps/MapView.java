@@ -177,6 +177,10 @@ public class MapView extends com.google.android.gms.maps.MapView implements Goog
                 context.getResources().getConfiguration() == null;
     }
 
+    private boolean isMapOperationSafe() {
+        return !destroyed && !paused && map != null && isAttachedToWindow();
+    }
+
     // We do this to fix this bug:
     // https://github.com/react-native-maps/react-native-maps/issues/271
     //
@@ -228,8 +232,7 @@ public class MapView extends com.google.android.gms.maps.MapView implements Goog
     }
 
 
-    @Override
-    public void onPause(LifecycleOwner owner) {
+    public void pauseSafely() {
         if (hasPermissions() && map != null) {
             //noinspection MissingPermission
             map.setMyLocationEnabled(false);
@@ -244,12 +247,18 @@ public class MapView extends com.google.android.gms.maps.MapView implements Goog
     }
 
     @Override
+    public void onPause(LifecycleOwner owner) {
+        pauseSafely();
+    }
+
+    @Override
     public void onStop(LifecycleOwner owner) {
         super.onStop();
     }
 
     @Override
     public void onDestroy(LifecycleOwner owner) {
+        detachLifecycleObserver();
         MapView.this.doDestroy();
     }
 
@@ -257,6 +266,7 @@ public class MapView extends com.google.android.gms.maps.MapView implements Goog
                    GoogleMapOptions googleMapOptions) {
         super(context, googleMapOptions);
         this.context = context;
+        attachLifecycleObserver();
         super.getMapAsync(this);
 
         final MapView view = this;
@@ -334,14 +344,18 @@ public class MapView extends com.google.android.gms.maps.MapView implements Goog
             getMapAsync((map)->{
                 onMapReady(map);
                 if (savedFeatures != null && !savedFeatures.isEmpty()) {
-                    for (int i = 0; i < savedFeatures.size(); i++) {
-                        MapFeature savedFeature = savedFeatures.get(i);
+                    features.clear();
+                    ArrayList<MapFeature> toRestore = savedFeatures;
+                    savedFeatures = null;
+                    for (int i = 0; i < toRestore.size(); i++) {
+                        MapFeature savedFeature = toRestore.get(i);
                         if (savedFeature != null) {
                             addFeature(savedFeature, i);
                         }
                     }
+                } else {
+                    savedFeatures = null;
                 }
-                savedFeatures = null;
             });
         }
     }
@@ -365,8 +379,7 @@ public class MapView extends com.google.android.gms.maps.MapView implements Goog
 
             // Pause safely if not already paused
             if (!paused) {
-                onPause();
-                paused = true;
+                pauseSafely();
             }
         }
 
@@ -789,8 +802,7 @@ public class MapView extends com.google.android.gms.maps.MapView implements Goog
         savedFeatures = null;
         try {
             if (!paused) {
-                onPause();
-                paused = true;
+                pauseSafely();
             }
             onDestroy();
             detachLifecycleObserver();
@@ -1166,27 +1178,35 @@ public class MapView extends com.google.android.gms.maps.MapView implements Goog
     }
 
     private void safeAddFeature(int index, MapFeature mapFeature){
-        if(paused || features.size() < index){
-            if (savedFeatures == null) {
-                savedFeatures = new ArrayList<>();
-            }
-
+        if (savedFeatures != null){
             // Ensure the list is large enough to set at the given index
-            while(savedFeatures.size() <= index){
+            while(savedFeatures.size() < index){
                 savedFeatures.add(null);
             }
-            savedFeatures.set(index, mapFeature);
+            savedFeatures.add(index, mapFeature);
             return;
         }
 
         // Ensure the list is large enough to set at the given index
-        while(features.size() <= index){
+        while(features.size() < index){
             features.add(null);
         }
-        features.set(index, mapFeature);
+        features.add(index, mapFeature);
     }
 
     public void addFeature(View child, int index) {
+        // When detached, skip addToMap calls and just track in savedFeatures
+        if (savedFeatures != null) {
+            if (child instanceof MapFeature) {
+                safeAddFeature(index, (MapFeature) child);
+            } else if (child instanceof ViewGroup) {
+                ViewGroup children = (ViewGroup) child;
+                for (int i = 0; i < children.getChildCount(); i++) {
+                    addFeature(children.getChildAt(i), index);
+                }
+            }
+            return;
+        }
         // Our desired API is to pass up annotations/overlays as children to the mapview component.
         // This is where we intercept them and do the appropriate underlying mapview action.
         if (child instanceof MapMarker) {
@@ -1273,10 +1293,19 @@ public class MapView extends com.google.android.gms.maps.MapView implements Goog
     }
 
     public int getFeatureCount() {
+        if (savedFeatures != null) {
+            return savedFeatures.size();
+        }
         return features.size();
     }
 
     public View getFeatureAt(int index) {
+        if (savedFeatures != null) {
+            if (index < savedFeatures.size()) {
+                return savedFeatures.get(index);
+            }
+            return null;
+        }
         if (index < features.size()) {
             return features.get(index);
         }
@@ -1284,7 +1313,16 @@ public class MapView extends com.google.android.gms.maps.MapView implements Goog
     }
 
     public void removeFeatureAt(int index) {
-        MapFeature feature = features.remove(index);
+        MapFeature feature;
+        if (savedFeatures != null) {
+            if (index < savedFeatures.size()) {
+                feature = savedFeatures.remove(index);
+            } else {
+                return;
+            }
+        } else {
+            feature = features.remove(index);
+        }
         if (feature instanceof MapMarker) {
             markerMap.remove(feature.getFeature());
             feature.removeFromMap(markerCollection);
@@ -1364,40 +1402,52 @@ public class MapView extends com.google.android.gms.maps.MapView implements Goog
     }
 
     public void animateToCamera(CameraPosition position, int duration) {
-        if (map == null) return;
-        CameraUpdate update = CameraUpdateFactory.newCameraPosition(position);
-        if (duration <= 0) {
-            map.moveCamera(update);
-        } else {
-            map.animateCamera(update, duration, null);
+        if (!isMapOperationSafe()) return;
+        try {
+            CameraUpdate update = CameraUpdateFactory.newCameraPosition(position);
+            if (duration <= 0) {
+                map.moveCamera(update);
+            } else {
+                map.animateCamera(update, duration, null);
+            }
+        } catch (IllegalStateException e) {
+            Log.w("MapView", "animateToCamera failed - map not in valid state: " + e.getMessage());
         }
     }
 
     public void animateToCamera(ReadableMap camera, int duration) {
-        if (map == null) return;
-        CameraPosition.Builder builder = new CameraPosition.Builder(map.getCameraPosition());
-        if (camera.hasKey("zoom")) {
-            builder.zoom((float) camera.getDouble("zoom"));
+        if (!isMapOperationSafe()) return;
+        try {
+            CameraPosition.Builder builder = new CameraPosition.Builder(map.getCameraPosition());
+            if (camera.hasKey("zoom")) {
+                builder.zoom((float) camera.getDouble("zoom"));
+            }
+            if (camera.hasKey("heading")) {
+                builder.bearing((float) camera.getDouble("heading"));
+            }
+            if (camera.hasKey("pitch")) {
+                builder.tilt((float) camera.getDouble("pitch"));
+            }
+            if (camera.hasKey("center")) {
+                ReadableMap center = camera.getMap("center");
+                builder.target(new LatLng(center.getDouble("latitude"), center.getDouble("longitude")));
+            }
+            animateToCamera(builder.build(), duration);
+        } catch (IllegalStateException e) {
+            Log.w("MapView", "animateToCamera failed - map not in valid state: " + e.getMessage());
         }
-        if (camera.hasKey("heading")) {
-            builder.bearing((float) camera.getDouble("heading"));
-        }
-        if (camera.hasKey("pitch")) {
-            builder.tilt((float) camera.getDouble("pitch"));
-        }
-        if (camera.hasKey("center")) {
-            ReadableMap center = camera.getMap("center");
-            builder.target(new LatLng(center.getDouble("latitude"), center.getDouble("longitude")));
-        }
-        animateToCamera(builder.build(), duration);
     }
 
     public void animateToRegion(LatLngBounds bounds, int duration) {
-        if (map == null) return;
-        if (duration <= 0) {
-            map.moveCamera(CameraUpdateFactory.newLatLngBounds(bounds, 0));
-        } else {
-            map.animateCamera(CameraUpdateFactory.newLatLngBounds(bounds, 0), duration, null);
+        if (!isMapOperationSafe()) return;
+        try {
+            if (duration <= 0) {
+                map.moveCamera(CameraUpdateFactory.newLatLngBounds(bounds, 0));
+            } else {
+                map.animateCamera(CameraUpdateFactory.newLatLngBounds(bounds, 0), duration, null);
+            }
+        } catch (IllegalStateException e) {
+            Log.w("MapView", "animateToRegion failed - map not in valid state: " + e.getMessage());
         }
     }
 
